@@ -1,7 +1,7 @@
 {
   "name": "omega-tracker",
   "productName": "Omega Tracker",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Desktop tracking client for Omega Track",
   "main": "src/main/main.js",
   "scripts": {
@@ -20,18 +20,23 @@
       "output": "dist"
     },
     "files": [
-      "**/*",
-      "!**/window-tracker.cs",
-      "!test",
-      "!.github"
+      "src/**/*",
+      "assets/**/*",
+      "env.json",
+      "package.json",
+      "!src/main/window-tracker.cs"
     ],
     "win": {
-      "publisherName": "Omega Trove LLC",
       "target": [
         "nsis"
       ],
       "icon": "assets/icon.ico",
-      "sign": "build/sign.js"
+      "azureSignOptions": {
+        "publisherName": "Omega Trove LLC",
+        "endpoint": "https://eus.codesigning.azure.net",
+        "codeSigningAccountName": "omegatrove-signing",
+        "certificateProfileName": "omegatrove-public"
+      }
     },
     "nsis": {
       "oneClick": false,
@@ -55,11 +60,7 @@
         "NSAppleEventsUsageDescription": "Omega Tracker reads the active window and browser tab title to record your work activity.",
         "NSLocationWhenInUseUsageDescription": "Omega Tracker records your work location for attendance tracking.",
         "NSSystemAdministrationUsageDescription": "Omega Tracker enforces focus rules by managing distracting app windows."
-      },
-      "files": [
-        "!**/window-tracker.exe",
-        "!**/window-tracker.cs"
-      ]
+      }
     },
     "dmg": {
       "sign": false
@@ -68,20 +69,34 @@
       "target": [
         "AppImage"
       ],
-      "category": "Utility",
-      "files": [
-        "!**/window-tracker.exe",
-        "!**/window-tracker.cs"
-      ]
+      "category": "Utility"
+    },
+    "asarUnpack": [
+      "src/main/window-tracker.exe"
+    ],
+    "publish": [
+      {
+        "provider": "generic",
+        "url": "https://hrm.omegatrack.ai/downloads/desktop/",
+        "channel": "latest"
+      }
+    ],
+    "electronFuses": {
+      "runAsNode": false,
+      "enableCookieEncryption": true,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true
     }
   },
   "author": "Omega Track",
   "license": "ISC",
   "dependencies": {
-    "electron-updater": "^6.8.3"
+    "electron-updater": "^6.8.11"
   },
   "devDependencies": {
-    "electron": "^29.0.0",
-    "electron-builder": "^24.13.3"
+    "electron": "45.5.0",
+    "electron-builder": "26.18.1"
   }
 }

@@ -10,7 +10,7 @@ const { createFakeDb } = require('./helpers/fake-idb');
 
 function loadLocation(db, { sessionId = 55, postFails = false, postStatus = 200 } = {}) {
     const src = readSource();
-    const idb = slice(src, 'function idbRequest', 'function assertItemLevelFailure');
+    const idb = slice(src, 'function idbRequest', 'async function assertItemLevelFailure');
     const buffer = slice(src, 'async function bufferLocation', '\n}');
     const send = slice(src, 'async function sendLocationToServer', '\n}');
 
@@ -26,7 +26,7 @@ function loadLocation(db, { sessionId = 55, postFails = false, postStatus = 200 
             if (${postFails}) throw new Error('offline');
             return { ok: ${postStatus} < 400, status: ${postStatus} };
         };
-        ${idb.slice(0, idb.lastIndexOf('function assertItemLevelFailure'))}
+        ${idb.slice(0, idb.lastIndexOf('async function assertItemLevelFailure'))}
         ${buffer}
         ${send}
         return { sendLocationToServer };
@@ -81,15 +81,17 @@ test('the buffered capture time is preserved, not restamped on upload', () => {
     // cannot masquerade as a live position on the map.
     const drain = slice(readSource(), "await drainQueue('offline_locations'", '});');
     assert.match(drain, /captured_at: item\.captured_at/);
-    assert.match(drain, /if \(String\(item\.time_log_id\)\.startsWith\('local_'\)\) throw new SyncUnavailableError\(\)/,
+    // Skipped, not ending the drain: one waiting point no longer blocks the rest (H3).
+    assert.match(drain, /if \(String\(item\.time_log_id\)\.startsWith\('local_'\)\) throw new SkipItemError\(\)/,
         'a point must wait for its session to get a real id');
 });
 
 test('queued locations are re-pointed when their offline session syncs', () => {
     const src = readSource();
-    const repoint = slice(src, '// Re-point everything still addressed by a local session id.', '\n                    }');
+    const repoint = slice(src, '// Re-point everything still addressed by a local session id,', 'console.error(`Could not re-point');
     assert.match(repoint, /offline_screenshots/);
     assert.match(repoint, /offline_locations/, 'locations need the same id fix-up as screenshots');
+    assert.match(repoint, /offline_activities/, 'activities too (revision H3)');
 });
 
 test('offline sessions are no longer excluded from location tracking', () => {

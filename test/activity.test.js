@@ -131,3 +131,11 @@ test('input counts are omitted rather than guessed', () => {
     assert.doesNotMatch(activityPayload, /mouse_clicks/);
     assert.match(activityPayload, /duration_seconds: consumeActivityDuration\(\)/);
 });
+
+test('one sample never covers more than two report intervals (revision DT2-6)', async () => {
+    const { api, state } = loadActivity();
+    api.consumeActivityDuration();
+    state.now += 16 * 3600 * 1000;   // a night with the lid shut and no suspend event
+    assert.strictEqual(api.consumeActivityDuration(), 120);
+});
+

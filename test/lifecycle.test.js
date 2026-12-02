@@ -6,10 +6,10 @@ const { createFakeDb } = require('./helpers/fake-idb');
 
 /* ---------------------------------------------------------------- day key */
 
-function loadDayLogic({ today, statsSeconds = 0, statsFails = false }) {
+function loadDayLogic({ today, statsSeconds = 0, statsFails = false, tracking = false, sessionSeconds = 0 }) {
     const src = readSource();
     const dayKey = slice(src, 'function localDayKey', '\n}');
-    const reconcile = slice(src, 'async function reconcileDailyTotal', '\n}');
+    const reconcile = slice(src, 'function serverSeconds', 'async function reconcileDailyTotal') + slice(src, 'async function reconcileDailyTotal', '\n}').slice('async function reconcileDailyTotal'.length);
     const rollover = slice(src, 'async function checkDayRollover', '\n}');
 
     const state = { seconds: 500, updates: 0, fetches: 0, caches: 0, now: today };
@@ -17,6 +17,8 @@ function loadDayLogic({ today, statsSeconds = 0, statsFails = false }) {
     const factory = new Function('state', `
         let seconds = state.seconds;
         let counterDayKey = null;
+        const isTracking = ${tracking};
+        const currentSessionSeconds = ${sessionSeconds};
         const API_BASE = 'https://example.test/api';
         const Date = function () { return new global.Date(state.now); };
         Date.now = () => new global.Date(state.now).getTime();
@@ -26,7 +28,7 @@ function loadDayLogic({ today, statsSeconds = 0, statsFails = false }) {
         const fetchWithAuth = async () => {
             state.fetches++;
             if (${statsFails}) throw new Error('offline');
-            return { json: async () => ({ today_total_seconds: ${statsSeconds} }) };
+            return { json: async () => ({ today_total_seconds: ${JSON.stringify(statsSeconds)} }) };
         };
         ${dayKey}
         ${reconcile}
@@ -73,6 +75,20 @@ test('the server value wins, not a blind zero', async () => {
     api.setDay('2026-08-19');
     await api.checkDayRollover();
     assert.strictEqual(api.read(), 1200);
+});
+
+test('the server total arriving as a string ("1200") is used (revision CT-4)', async () => {
+    const { api } = loadDayLogic({ today: '2026-08-20T00:05:00', statsSeconds: '1200' });
+    api.setDay('2026-08-19');
+    await api.checkDayRollover();
+    assert.strictEqual(api.read(), 1200);
+});
+
+test('a running session is added to the server total, not dropped from the counter', async () => {
+    const { api } = loadDayLogic({ today: '2026-08-20T00:05:00', statsSeconds: '1200', tracking: true, sessionSeconds: 300 });
+    api.setDay('2026-08-19');
+    await api.checkDayRollover();
+    assert.strictEqual(api.read(), 1500);
 });
 
 test('a failed reconcile still leaves the counter reset, not stale', async () => {

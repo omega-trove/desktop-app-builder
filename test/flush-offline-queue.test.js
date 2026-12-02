@@ -21,7 +21,8 @@ function loadFlush(db, { fetchImpl, online = true } = {}) {
     const factory = new Function(
         'offlineDb', 'fetchWithAuth', 'updateSyncStatus', 'navigator', 'API_BASE',
         'token', 'decryptScreenshot', 'FormData', 'console', 'calls',
-        `${block}
+        `const clientNowEpoch = () => 1700000000;
+         ${block}
          return { flushOfflineQueue, get isFlushing() { return isFlushing; } };`
     );
 

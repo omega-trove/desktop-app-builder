@@ -141,7 +141,9 @@ let activitySampleCount = 0;
 let activeSampleCount = 0;
 let activitySamplerInterval = null;
 let lastKnownActivityPercentage = null;
+const MAX_ACTIVITY_SAMPLE_SECONDS = 120;
 let lastActivityReportAt = null;
+let activityMsBeforeSuspend = null;   // the part of the current sample before a suspend
 
 // Dynamic Prohibited Apps BlockList
 let blockList = ['netflix', 'facebook', 'youtube', 'مباراة', 'game'];
@@ -159,7 +161,7 @@ let offlineDb;
 let markOfflineDbReady;
 const offlineDbReady = new Promise((resolve) => { markOfflineDbReady = resolve; });
 
-const request = indexedDB.open("OmegaTrackerDB", 5);
+const request = indexedDB.open("OmegaTrackerDB", 6);
 request.onupgradeneeded = event => {
     offlineDb = event.target.result;
     if (!offlineDb.objectStoreNames.contains('offline_screenshots')) {
@@ -183,6 +185,11 @@ request.onupgradeneeded = event => {
     // kill from Task Manager — and recoverInterruptedSession() closes it out.
     if (!offlineDb.objectStoreNames.contains('active_session')) {
         offlineDb.createObjectStore('active_session', { keyPath: 'id' });
+    }
+    // Items the server refused for good (2.0.0, revision H1). Kept, never
+    // deleted: support can read them back instead of the work being gone.
+    if (!offlineDb.objectStoreNames.contains('dead_letter')) {
+        offlineDb.createObjectStore('dead_letter', { keyPath: 'dl_id', autoIncrement: true });
     }
 };
 request.onsuccess = event => {
@@ -245,10 +252,39 @@ document.getElementById('logoutBtn').addEventListener('click', async (event) => 
     if (timerCommandInterval) { clearInterval(timerCommandInterval); timerCommandInterval = null; }
     if (taskListInterval) { clearInterval(taskListInterval); taskListInterval = null; }
     externalTimeLogId = null;
+    // Send what is queued while the token still works, then revoke it on the
+    // server: logging out only forgot it locally, and it stayed valid for up
+    // to 30 days (revision DT-9). Neither may keep the user from logging out.
+    await withTimeout(flushOfflineQueue(), 10000).catch(() => {});
+    await revokeToken();
     localStorage.removeItem('user_name');
     window.electronAPI.clearToken();
     window.electronAPI.navigateTo('login');
 });
+
+function withTimeout(promise, ms) {
+    return Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms))]);
+}
+
+// POST /auth/logout with this token, best effort (revision DT-9).
+async function revokeToken() {
+    if (!token) return false;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+        const res = await fetch(`${API_BASE}/auth/logout`, {
+            method: 'POST',
+            headers: { 'Authorization': `Bearer ${token}`, 'Accept': 'application/json' },
+            signal: controller.signal,
+        });
+        return res.ok;
+    } catch (e) {
+        console.warn('Could not revoke the token on the server:', e && e.message);
+        return false;
+    } finally {
+        clearTimeout(timer);
+    }
+}
 
 const getHeaders = () => ({
     'Authorization': `Bearer ${token}`,
@@ -256,10 +292,35 @@ const getHeaders = () => ({
     'Content-Type': 'application/json'
 });
 
+// App version and OS, read once at boot (revision DT2-10).
+let clientInfo = null;
+
+// Session-expiry hand-off between fetchWithAuth and stopTracking (revision CT-8).
+let handlingSessionExpiry = false;
+let stopInProgress = false;
+let loginRedirectAfterStop = false;
+
+function goToLogin() {
+    if (window.electronAPI) {
+        window.electronAPI.clearToken();
+        window.electronAPI.navigateTo('login');
+    }
+}
+
+// The PC's clock at sending time, so the server can correct times this PC's
+// clock produced (revision DL-5; used by stops and the offline sync).
+function clientNowEpoch() {
+    return Math.floor(Date.now() / 1000);
+}
+
 async function fetchWithAuth(url, options = {}) {
     const headers = {
         'Authorization': `Bearer ${token}`,
         'Accept': 'application/json',
+        ...(clientInfo ? {
+            'X-Client-Version': String(clientInfo.version || ''),
+            'X-Client-Platform': `${clientInfo.platform || ''} ${clientInfo.osRelease || ''}`.trim(),
+        } : {}),
         ...options.headers
     };
     if (!(options.body instanceof FormData)) {
@@ -286,19 +347,33 @@ async function fetchWithAuth(url, options = {}) {
     }
     if (res.status === 401) {
         console.warn('Session expired or unauthorized. Redirecting to login...');
-        if (isTracking) {
-            try {
-                await stopTracking();
-            } catch (e) {
-                console.error('Error stopping tracking during 401 redirect:', e);
+        const expired = new Error('Session expired. Please log in again.');
+        expired.authExpired = true; // not the item's fault (revision H1)
+        // The stop below gets its own 401: just throw, so it is queued; the
+        // outer handler goes to login afterwards (revision CT-8).
+        if (handlingSessionExpiry) throw expired;
+        handlingSessionExpiry = true;
+        try {
+            if (isTracking) {
+                try {
+                    await stopTracking();
+                } catch (e) {
+                    console.error('Error stopping tracking during 401 redirect:', e);
+                }
             }
+        } finally {
+            handlingSessionExpiry = false;
         }
         localStorage.removeItem('user_name');
-        if (window.electronAPI) {
-            window.electronAPI.clearToken();
-            window.electronAPI.navigateTo('login');
+        // A stop is still writing its offline copy: leaving the page now could
+        // tear the renderer down before IndexedDB commits. stopTracking() goes
+        // to login when it has finished.
+        if (stopInProgress) {
+            loginRedirectAfterStop = true;
+        } else {
+            goToLogin();
         }
-        throw new Error('Session expired. Please log in again.');
+        throw expired;
     }
     return res;
 }
@@ -337,8 +412,8 @@ async function initDailyTime() {
         // Must be a type check, not a truthiness check: on the first launch of a
         // new day the server legitimately reports 0, and `if (0)` would skip the
         // assignment and leave yesterday's total on the clock.
-        if (typeof data.today_total_seconds === 'number') {
-            seconds = data.today_total_seconds;
+        if (serverSeconds(data.today_total_seconds) !== null) {
+            seconds = serverSeconds(data.today_total_seconds);
             counterDayKey = localDayKey();
             cacheDailyTotal();
         }
@@ -650,6 +725,12 @@ async function boot() {
     // Close out a session the previous run was killed in the middle of, BEFORE
     // asking for today's total — so the recovered time is already part of the
     // number the user sees rather than appearing a minute later.
+    try {
+        clientInfo = window.electronAPI.getClientInfo ? await window.electronAPI.getClientInfo() : null;
+    } catch (e) {
+        clientInfo = null;
+    }
+
     await recoverInterruptedSession();
 
     await initDailyTime();
@@ -679,8 +760,12 @@ async function boot() {
 }
 boot();
 
+// One poll at a time: a slow server stacked them up (revision DT2-14).
+let streamCheckInFlight = false;
+
 async function checkStreamStatus() {
-    if (!isTracking) return;
+    if (!isTracking || streamCheckInFlight) return;
+    streamCheckInFlight = true;
     try {
         const response = await fetchWithAuth(`${API_BASE}/tracking/should-stream`);
         const data = await response.json();
@@ -703,28 +788,10 @@ async function checkStreamStatus() {
         }
 
         // Handle Remote Commands (e.g. switch active screen or click)
-        if (data.remote_commands && data.remote_commands.length > 0) {
-            data.remote_commands.forEach(cmd => {
-                if (cmd.type === 'switch_screen') {
-                    console.log(`WebRTC Remote Command: Switch screen to index ${cmd.screen}`);
-                    activeScreenIndex = parseInt(cmd.screen);
-                    if (isStreaming) {
-                        initiateWebRTCStream(); // Restart stream with the new screen
-                    }
-                } else if (cmd.type === 'click') {
-                    const xPercent = parseFloat(cmd.x_percent) || 0;
-                    const yPercent = parseFloat(cmd.y_percent) || 0;
-                    const x = Math.round(xPercent * window.screen.width);
-                    const y = Math.round(yPercent * window.screen.height);
-                    console.log(`WebRTC Remote Click: Simulating mouse click at ${x}, ${y}`);
-                    if (window.electronAPI && window.electronAPI.simulateMouseClick) {
-                        window.electronAPI.simulateMouseClick(x, y);
-                    }
-                }
-            });
-        }
+        handleRemoteCommands(data.remote_commands);
 
         streamActive = stream_active;
+        reportScreenViewed();
         if (streamActive) {
             startMjpegStream();
         } else {
@@ -745,12 +812,31 @@ async function checkStreamStatus() {
         }
     } catch(e) {
         console.error('should-stream error:', e);
+    } finally {
+        streamCheckInFlight = false;
     }
 }
 
 function startStreamPolling() {
     if (shouldStreamCheckInterval) clearInterval(shouldStreamCheckInterval);
     shouldStreamCheckInterval = setInterval(checkStreamStatus, currentPollRate);
+}
+
+// What a failed session/start means (revision H4). Only no answer, or the
+// server failing (5xx, 408), is "offline", where a local session is kept and
+// synced later. Any other answer (403 for a deactivated account, 422, 429, 401)
+// is a refusal: it used to start an offline session all the same, which was
+// then synced and paid, e.g. after the account was reactivated.
+function startRefusal(response, data) {
+    if (!response || response.status >= 500 || response.status === 408) return null;
+    const refused = new Error((data && data.message) || ('HTTP ' + response.status));
+    refused.startRefused = true;
+    refused.status = response.status;
+    return refused;
+}
+
+function isStartRefusal(err) {
+    return !!(err && (err.startRefused || err.authExpired));
 }
 
 // options.attachTimeLogId : when set, ATTACH to an HRM-created session instead of
@@ -827,8 +913,8 @@ async function startTracking(options = {}) {
             try {
                 const statsRes = await fetchWithAuth(`${API_BASE}/tracking/today-stats`, { timeoutMs: 8000 });
                 const stats = await statsRes.json();
-                if (typeof stats.today_total_seconds === 'number') {
-                    seconds = stats.today_total_seconds;
+                if (serverSeconds(stats.today_total_seconds) !== null) {
+                    seconds = serverSeconds(stats.today_total_seconds);
                 }
             } catch (e) {
                 console.warn('today-stats refresh on attach failed (keeping current value):', e && e.message);
@@ -843,8 +929,10 @@ async function startTracking(options = {}) {
                     method: 'POST',
                     body: JSON.stringify({ project_id: null, task_id: taskId, task_title: taskTitle })
                 });
-                const data = await response.json();
-                if(!response.ok) throw new Error(data.message || 'Failed to start session');
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) {
+                    throw startRefusal(response, data) || new Error(data.message || 'Failed to start session');
+                }
 
                 timeLogId = data.time_log_id;
                 // Keep the daily counter flowing on a seamless auto-continue; only a
@@ -852,13 +940,14 @@ async function startTracking(options = {}) {
                 if (!keepSeconds) {
                     // `|| seconds` would reject a legitimate 0 at the start of a
                     // new day and keep the previous day's total (see loadInitialTime).
-                    seconds = typeof data.today_total_seconds === 'number'
-                        ? data.today_total_seconds
-                        : seconds;
+                    seconds = serverSeconds(data.today_total_seconds) ?? seconds;
                 }
                 document.getElementById('statusText').innerText = __('tracking_active');
 
             } catch(netErr) {
+                // A refusal is an answer, not an outage: the outer handler shows
+                // it and nothing starts (revision H4).
+                if (isStartRefusal(netErr)) throw netErr;
                 console.warn("Offline! creating shadow local session", netErr);
                 // Secure client UUID bound to precise timestamp and random noise
                 timeLogId = 'local_' + Date.now() + '_' + Math.random().toString(36).substring(2, 10);
@@ -946,6 +1035,9 @@ async function startTracking(options = {}) {
         // tear them back down instead of leaving a zombie (timer ticking while
         // isTracking is false). Reset fully to the idle state before alerting.
         isTracking = false;
+        if (window.electronAPI && window.electronAPI.setTrackingActive) {
+            window.electronAPI.setTrackingActive(false);
+        }
         externalTimeLogId = null; // never leave a mirror marker set on a failed start
         stopCounterTicking();
         stopActivitySampling();
@@ -974,9 +1066,27 @@ async function startTracking(options = {}) {
 //   session/{id}/stop. Used when HRM has already closed the session server-side
 //   (a web Stop, or a task switch where the web start already closed the old log).
 async function stopTracking(options = {}) {
+    stopInProgress = true;
+    try {
+        await stopTrackingNow(options);
+    } finally {
+        stopInProgress = false;
+        // A 401 during this stop waited for its offline copy (revision CT-8).
+        if (loginRedirectAfterStop) {
+            loginRedirectAfterStop = false;
+            goToLogin();
+        }
+    }
+}
+
+async function stopTrackingNow(options = {}) {
     const skipServerStop = options.skipServerStop === true;
     // Reset local tracking states synchronously and instantly to prevent leaks/freezes
     isTracking = false;
+    // Meeting mode belongs to one session; left on, the next one started in
+    // it, unbounded while offline (revision DT2-18).
+    const meetingToggle = document.getElementById('meetingModeToggle');
+    if (meetingToggle) meetingToggle.checked = false;
     if (window.electronAPI && window.electronAPI.setTrackingActive) {
         window.electronAPI.setTrackingActive(false);  // close (X) now prompts exit-or-background
     }
@@ -1006,6 +1116,7 @@ async function stopTracking(options = {}) {
         streamInterval = null;
     }
     streamActive = false;
+    reportScreenViewed();
     
     if (adaptiveAntiCheatInterval) clearInterval(adaptiveAntiCheatInterval);
     stopWebRTCStream();
@@ -1085,7 +1196,7 @@ async function stopTracking(options = {}) {
             try {
                 const stopRes = await fetchWithAuth(`${API_BASE}/tracking/session/${targetLogId}/stop`, {
                     method: 'POST',
-                    body: JSON.stringify({ total_seconds: targetSeconds }),
+                    body: JSON.stringify({ total_seconds: targetSeconds, client_now_epoch: clientNowEpoch() }),
                     // A stop is a tiny request. Cap it well under the shutdown
                     // safety net so quitting never waits out the full default.
                     timeoutMs: 8000
@@ -1239,13 +1350,20 @@ async function recoverInterruptedSession() {
         return;
     }
 
-    // A server-side session. Stop it directly rather than queueing, so the
-    // daily total fetched moments later already includes it; fall back to the
-    // queue only if that fails.
+    // A server-side session. First send the evidence the outage left queued:
+    // a stop that arrives long after the last evidence the server has is ended
+    // at that evidence, so stopping first underpaid the session (revision H2).
+    // Then stop it directly rather than queueing, so the daily total fetched
+    // moments later already includes it; fall back to the queue if that fails.
+    try {
+        await flushOfflineQueue();
+    } catch (e) {
+        console.warn('Could not send the queued evidence before the recovery stop:', e);
+    }
     try {
         const res = await fetchWithAuth(`${API_BASE}/tracking/session/${record.time_log_id}/stop`, {
             method: 'POST',
-            body: JSON.stringify({ total_seconds: seconds, ended_at: endedAt }),
+            body: JSON.stringify({ total_seconds: seconds, ended_at: endedAt, client_now_epoch: clientNowEpoch() }),
             timeoutMs: 8000
         });
         if (!res.ok) throw new Error('Stop rejected with HTTP ' + res.status);
@@ -1360,13 +1478,25 @@ function reanchorCounter() {
  * Pull the authoritative daily total from the server and adopt it.
  * `reason` is for the log only.
  */
+// The server's daily total as a number. MySQL's SUM() reached the app as a
+// string ("1040"), which every `typeof === 'number'` check ignored, so the
+// server total was never used (revision CT-4).
+function serverSeconds(value) {
+    if (value === null || value === undefined || value === '') return null;
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+}
+
 async function reconcileDailyTotal(reason) {
     try {
         const res = await fetchWithAuth(`${API_BASE}/tracking/today-stats`);
         const data = await res.json();
 
-        if (typeof data.today_total_seconds === 'number') {
-            seconds = data.today_total_seconds;
+        const total = serverSeconds(data.today_total_seconds);
+        if (total !== null) {
+            // The server counts finished sessions only: the one running now
+            // is added, or the counter would drop by its time (revision CT-4).
+            seconds = total + (isTracking ? currentSessionSeconds : 0);
             counterDayKey = localDayKey();
             cacheDailyTotal();
             updateTimerUI();
@@ -1409,6 +1539,8 @@ if (window.electronAPI && window.electronAPI.onPowerSuspend) {
         console.log('System suspending — counter anchor released.');
         lastTickMs = null;   // the next tick after resume anchors instead of crediting
         tickRemainderMs = 0;
+        // The activity sample in progress keeps only its part before the sleep.
+        activityMsBeforeSuspend = lastActivityReportAt === null ? null : Date.now() - lastActivityReportAt;
         // Checkpoint before the machine goes down: a suspend is frequently the
         // last thing that happens before a battery dies or an update reboots.
         if (isTracking) writeActiveSession();
@@ -1421,6 +1553,10 @@ if (window.electronAPI && window.electronAPI.onPowerResume) {
         console.log(`System resumed${sleptSeconds === null ? '' : ` after ${sleptSeconds}s`}.`);
 
         reanchorCounter();
+        if (activityMsBeforeSuspend !== null) {
+            lastActivityReportAt = Date.now() - activityMsBeforeSuspend;
+            activityMsBeforeSuspend = null;
+        }
 
         // A suspension can easily straddle midnight.
         const rolled = await checkDayRollover();
@@ -1497,7 +1633,10 @@ function consumeActivityDuration() {
     const now = Date.now();
     const elapsedMs = lastActivityReportAt === null ? 0 : now - lastActivityReportAt;
     lastActivityReportAt = now;
-    return Math.max(1, Math.round(elapsedMs / 1000));
+    // Never more than two report intervals: a sample once covered a whole
+    // night's sleep (up to 57,700 s), corrupting meeting and productivity
+    // totals (revision DT2-6). Sleep itself is carved out on suspend/resume.
+    return Math.min(MAX_ACTIVITY_SAMPLE_SECONDS, Math.max(1, Math.round(elapsedMs / 1000)));
 }
 
 async function syncTelemetry() {
@@ -1569,12 +1708,13 @@ async function uploadScreenshot(base64Image, screenIndex = 0, activityPercentage
         // Dynamically retrieve active window for the screenshot metadata
         let activeWin = 'Unknown Window';
         try {
-            activeWin = await window.electronAPI.getActiveWindow();
+            activeWin = (await activeWindowInfo()).title;
         } catch (winErr) {
             console.warn("Failed to get active window for screenshot:", winErr);
         }
         const displayIndexText = ` [Screen ${screenIndex + 1}]`;
         formData.append('window_title', (activeWin || 'Omega Tracker Target') + displayIndexText);
+        formData.append('captured_at', new Date().toISOString());   // revision DL-8
 
         try {
             const res = await fetchWithAuth(`${API_BASE}/tracking/screenshot`, {
@@ -1678,6 +1818,32 @@ async function pruneQueue(storeName) {
 // counting those as item failures would quarantine a healthy queue.
 class SyncUnavailableError extends Error {}
 
+// Tells the employee once an hour that the server's storage is full and
+// screenshots are being kept on this PC (revision H6). They used to be
+// dropped after 5 tries with no sign anything was wrong.
+let storageFullNoticeAt = 0;
+function notifyStorageFull() {
+    if (Date.now() - storageFullNoticeAt < 3600000) return;
+    storageFullNoticeAt = Date.now();
+    if (typeof showToast === 'function') showToast(__('storage_full_notice'), { variant: 'warn' });
+}
+
+// Thrown for an item that cannot be sent yet (its offline session has no
+// server id): left in place, not counted, and the drain moves on to the next
+// one. It used to end the drain, so one such row blocked its queue for good
+// (revision H3).
+class SkipItemError extends Error {}
+
+// A failure that says nothing about the item itself (revision H1): no answer
+// at all (fetch rejects with TypeError, or AbortError on our timeout), or the
+// session just ended (fetchWithAuth marks it and is already going to login).
+// These were counted as the item's fault, so a server outage of ~100 s
+// deleted every queued stop, screenshot, activity and location.
+function isTransportFailure(err) {
+    return err instanceof SyncUnavailableError
+        || (err && (err.name === 'TypeError' || err.name === 'AbortError' || err.authExpired === true));
+}
+
 function idbRequest(request) {
     return new Promise((resolve, reject) => {
         request.onsuccess = () => resolve(request.result);
@@ -1709,18 +1875,31 @@ function putInto(storeName, value) {
     return idbTransaction(tx);
 }
 
-// Classify a response the way the drain loop needs it: a 4xx is this item's
-// fault, anything else (5xx, timeout, DNS failure) is the transport's.
-function assertItemLevelFailure(response) {
-    if (!response || response.status >= 500) throw new SyncUnavailableError();
+// Classify a response the way the drain loop needs it. Transport, so keep the
+// item and count nothing: no response, 5xx, 408, 429 (rate limit) and a full
+// storage quota (the server's 422 with storage_full; dropping screenshots
+// there lost every one of them once the quota filled, revision H6). Any other
+// 4xx is this item's fault.
+async function assertItemLevelFailure(response) {
+    if (!response || response.status >= 500 || response.status === 408 || response.status === 429) {
+        throw new SyncUnavailableError();
+    }
+    if (response.status === 422) {
+        let body = null;
+        try { body = await response.clone().json(); } catch (e) { /* not JSON */ }
+        if (body && body.storage_full) {
+            if (typeof notifyStorageFull === 'function') notifyStorageFull(body.message);
+            throw new SyncUnavailableError();
+        }
+    }
 }
 
-async function recordItemFailure(storeName, keyField, item) {
+async function recordItemFailure(storeName, keyField, item, err) {
     const attempts = (item.sync_attempts || 0) + 1;
 
     if (attempts >= MAX_SYNC_ATTEMPTS) {
-        console.error(`Dropping ${storeName} item ${item[keyField]} after ${attempts} rejected attempts.`);
-        await removeFrom(storeName, item[keyField]).catch(() => {});
+        console.error(`Moving ${storeName} item ${item[keyField]} to dead_letter after ${attempts} rejected attempts.`);
+        await moveToDeadLetter(storeName, keyField, item, err && err.message);
         return;
     }
 
@@ -1728,9 +1907,25 @@ async function recordItemFailure(storeName, keyField, item) {
     await putInto(storeName, item).catch(() => {});
 }
 
+// Keep a refused item instead of deleting it (revision H1). The row leaves its
+// queue only once it is safely in dead_letter.
+async function moveToDeadLetter(storeName, keyField, item, reason) {
+    try {
+        await putInto('dead_letter', { store: storeName, item, reason: reason || null, moved_at: new Date().toISOString() });
+        await removeFrom(storeName, item[keyField]);
+    } catch (e) {
+        console.error(`Could not move ${storeName} item ${item[keyField]} to dead_letter; it stays queued:`, e);
+    }
+}
+
 // Walks a queue item by item. A rejected item is counted and skipped rather than
 // stopping the drain — one undecryptable screenshot used to block every
 // screenshot queued behind it, permanently.
+// At most this many items per queue per flush cycle (one every 20 s), so a
+// large backlog can't use up the tracking rate limit the live session also
+// needs (revision CT-3). The rest go in the next cycles.
+const MAX_ITEMS_PER_CYCLE = 60;
+
 async function drainQueue(storeName, keyField, sendItem) {
     let items;
     try {
@@ -1740,14 +1935,18 @@ async function drainQueue(storeName, keyField, sendItem) {
         return;
     }
 
+    let sent = 0;
     for (const item of items || []) {
+        if (sent >= MAX_ITEMS_PER_CYCLE) return;
         try {
+            sent++;
             await sendItem(item);
             await removeFrom(storeName, item[keyField]).catch((e) =>
                 console.error(`Synced ${storeName} item ${item[keyField]} but failed to purge it:`, e));
         } catch (err) {
-            if (err instanceof SyncUnavailableError) return; // server down — try the whole queue again later
-            await recordItemFailure(storeName, keyField, item);
+            if (err instanceof SkipItemError) continue;  // not sendable yet; the rest may be
+            if (isTransportFailure(err)) return;         // try the whole queue again later
+            await recordItemFailure(storeName, keyField, item, err);
         }
     }
 }
@@ -1783,28 +1982,39 @@ async function flushOfflineQueue() {
             try {
                 const syncRes = await fetchWithAuth(`${API_BASE}/tracking/sync-offline-sessions`, {
                     method: 'POST',
-                    body: JSON.stringify({ sessions }),
+                    body: JSON.stringify({ sessions, client_now_epoch: clientNowEpoch() }),
                 });
 
                 if (syncRes.ok) {
                     const data = await syncRes.json();
                     const mappedIds = data.mapped_ids || {};
+                    const rejected = data.rejected || {};
 
                     // Purge only what we actually sent, by key — never the whole store.
+                    // A session the server refused is kept in dead_letter (revision H1).
                     for (const sess of sessions) {
+                        if (rejected[sess.client_id]) {
+                            await moveToDeadLetter('offline_sessions', 'client_id', sess, 'rejected: ' + rejected[sess.client_id]);
+                            continue;
+                        }
                         await removeFrom('offline_sessions', sess.client_id).catch((e) =>
                             console.error('Failed to purge synced session', sess.client_id, e));
                     }
 
-                    // Re-point everything still addressed by a local session id.
-                    if (Object.keys(mappedIds).length > 0) {
-                        for (const storeName of ['offline_screenshots', 'offline_locations']) {
+                    // Re-point everything still addressed by a local session id,
+                    // activities included: they were left on the local id and
+                    // blocked their queue for good (revision H3). Evidence of a
+                    // refused session can never be sent; it goes to dead_letter.
+                    if (Object.keys(mappedIds).length > 0 || Object.keys(rejected).length > 0) {
+                        for (const storeName of ['offline_screenshots', 'offline_activities', 'offline_locations']) {
                             try {
                                 const rows = await readAll(storeName);
                                 for (const row of rows || []) {
                                     if (mappedIds[row.time_log_id]) {
                                         row.time_log_id = mappedIds[row.time_log_id];
                                         await putInto(storeName, row).catch(() => {});
+                                    } else if (rejected[row.time_log_id]) {
+                                        await moveToDeadLetter(storeName, 'id', row, 'session rejected: ' + rejected[row.time_log_id]);
                                     }
                                 }
                             } catch (err) {
@@ -1823,7 +2033,7 @@ async function flushOfflineQueue() {
             // Still bound to a local session id — that session has not synced
             // yet, so there is no server-side row to attach this to. Leave it
             // queued without counting an attempt against it.
-            if (String(item.time_log_id).startsWith('local_')) throw new SyncUnavailableError();
+            if (String(item.time_log_id).startsWith('local_')) throw new SkipItemError();
 
             let imageBlob;
             if (item.encrypted_image && item.iv) {
@@ -1837,6 +2047,8 @@ async function flushOfflineQueue() {
             formData.append('image', imageBlob, `shot_offline_${item.timestamp}.jpg`);
             formData.append('activity_percentage', item.activity_percentage);
             formData.append('window_title', item.window_title);
+            // Taken when captured, not when the queue reached the server (revision DL-8).
+            if (item.timestamp) formData.append('captured_at', new Date(item.timestamp).toISOString());
 
             const response = await fetchWithAuth(`${API_BASE}/tracking/screenshot`, {
                 method: 'POST',
@@ -1845,7 +2057,7 @@ async function flushOfflineQueue() {
             });
 
             if (!response.ok) {
-                assertItemLevelFailure(response);
+                await assertItemLevelFailure(response);
                 throw new Error(`Screenshot rejected with ${response.status}`);
             }
 
@@ -1855,7 +2067,7 @@ async function flushOfflineQueue() {
 
         // 3. Activities.
         await drainQueue('offline_activities', 'id', async (item) => {
-            if (String(item.time_log_id).startsWith('local_')) throw new SyncUnavailableError();
+            if (String(item.time_log_id).startsWith('local_')) throw new SkipItemError();
 
             const response = await fetchWithAuth(`${API_BASE}/tracking/activity`, {
                 method: 'POST',
@@ -1863,14 +2075,14 @@ async function flushOfflineQueue() {
             });
 
             if (!response.ok) {
-                assertItemLevelFailure(response);
+                await assertItemLevelFailure(response);
                 throw new Error(`Activity rejected with ${response.status}`);
             }
         });
 
         // 4. Locations.
         await drainQueue('offline_locations', 'id', async (item) => {
-            if (String(item.time_log_id).startsWith('local_')) throw new SyncUnavailableError();
+            if (String(item.time_log_id).startsWith('local_')) throw new SkipItemError();
 
             const response = await fetchWithAuth(`${API_BASE}/tracking/location`, {
                 method: 'POST',
@@ -1885,7 +2097,7 @@ async function flushOfflineQueue() {
             });
 
             if (!response.ok) {
-                assertItemLevelFailure(response);
+                await assertItemLevelFailure(response);
                 throw new Error(`Location rejected with ${response.status}`);
             }
         });
@@ -1894,11 +2106,11 @@ async function flushOfflineQueue() {
         await drainQueue('offline_stops', 'time_log_id', async (item) => {
             const response = await fetchWithAuth(`${API_BASE}/tracking/session/${item.time_log_id}/stop`, {
                 method: 'POST',
-                body: JSON.stringify({ total_seconds: item.total_seconds, ended_at: item.stopped_at }),
+                body: JSON.stringify({ total_seconds: item.total_seconds, ended_at: item.stopped_at, client_now_epoch: clientNowEpoch() }),
             });
 
             if (!response.ok) {
-                assertItemLevelFailure(response);
+                await assertItemLevelFailure(response);
                 throw new Error(`Stop rejected with ${response.status}`);
             }
         });
@@ -1957,7 +2169,7 @@ async function enforceDistractionBlock() {
 
     distractionBusy = true;
     try {
-        let title = await window.electronAPI.getActiveWindow();
+        const title = (await activeWindowInfo()).title;
         if (!isWindowProhibited(title)) return false;
         await triggerDistractionResponse(title);
         return true;
@@ -2060,12 +2272,39 @@ function dismissDistractionWarning() {
     }
 }
 
+// The foreground window as { app, title } (revision H5). The main process of
+// 1.0.0 answered with the title only; both shapes are accepted.
+async function activeWindowInfo() {
+    const raw = await window.electronAPI.getActiveWindow();
+    if (raw && typeof raw === 'object') {
+        return { app: String(raw.app || ''), title: String(raw.title || 'Unknown Window') };
+    }
+    return { app: '', title: String(raw || 'Unknown Window') };
+}
+
+// The app a sample belongs to (revision H5): the process name when the OS
+// helper gives one, else the part of the title after its last " - "
+// ("Q4 report - Word" gives "Word"). Never the title's first word and never
+// the meeting tag: "Unknown", "[In" and "[في" were all that reached the
+// server from July 2026 on. Capped at the server's 255.
+function appNameFor(processName, title) {
+    const proc = String(processName || '').trim();
+    if (proc) return proc.slice(0, 255);
+    const t = String(title || '').trim();
+    if (!t || /^Unknown Window/i.test(t)) return 'Unknown';
+    const parts = t.split(/\s+[-–—|]\s+/).map((p) => p.trim()).filter(Boolean);
+    return (parts.length > 1 ? parts[parts.length - 1] : t).slice(0, 255);
+}
+
 async function uploadActivity() {
     // -------------------------
     // ACTIVE BLOCKER (ANTI-PROCRASTINATION)
     // -------------------------
-    // Retrieve the true OS window title using native IPC.
-    let activeWindowTitle = await window.electronAPI.getActiveWindow();
+    // Retrieve the true OS window (app and title) using native IPC. The app
+    // name is taken before the meeting tag is added to the title.
+    const activeWin = await activeWindowInfo();
+    let activeWindowTitle = activeWin.title;
+    const appName = appNameFor(activeWin.app, activeWin.title);
 
     if (document.getElementById('meetingModeToggle') && document.getElementById('meetingModeToggle').checked) {
         activeWindowTitle = __('in_meeting_tag') + activeWindowTitle;
@@ -2082,15 +2321,6 @@ async function uploadActivity() {
     }
 
 
-    // Determine App Name heuristically from window title
-    let appName = 'Unknown Web/App';
-    if(activeWindowTitle.includes('-')) {
-        let parts = activeWindowTitle.split('-');
-        appName = parts[parts.length - 1].trim();
-    } else if (activeWindowTitle.includes('Google Chrome')) appName = 'Chrome';
-    else if (activeWindowTitle.includes('Edge')) appName = 'Edge';
-    else appName = activeWindowTitle.split(' ')[0] || 'App';
-
     // keystrokes / mouse_clicks are omitted rather than invented — see the
     // activity-measurement note at the top of this file. Both are optional
     // server-side and default to 0, and the server's automation detector reads
@@ -2099,7 +2329,10 @@ async function uploadActivity() {
     const activities = [{
         app_name: appName,
         window_title: activeWindowTitle,
-        duration_seconds: consumeActivityDuration()
+        duration_seconds: consumeActivityDuration(),
+        // When it was measured, not when it is uploaded: a queued sample was
+        // dated at sync time (revision DL-8).
+        captured_at: new Date().toISOString()
     }];
 
     // If tracking is offline / local, buffer to IndexedDB immediately without fetching
@@ -2125,6 +2358,16 @@ async function uploadActivity() {
                 activities: activities
             })
         });
+        // A 429 or a server error says nothing about the data: keep it for the
+        // queue. It used to be read as success and the minute was lost
+        // (revision CT-6). Any other refusal is final and not re-sent.
+        if (!response.ok) {
+            if (response.status >= 500 || response.status === 408 || response.status === 429) {
+                throw new SyncUnavailableError();
+            }
+            console.warn(`Activity refused with HTTP ${response.status}; not re-sent.`);
+            return;
+        }
         const data = await response.json();
 
         // Server-authoritative distracting-app enforcement. The server classifies
@@ -2395,81 +2638,16 @@ async function trackLocationViaNativeOrIp() {
                     }
                 }
             }
-            console.warn("OS-Native Geolocation returned unknown or invalid format. Trying Geo-IP fallback...");
+            console.warn("OS-Native Geolocation returned unknown or invalid format; no location this time.");
         } catch (err) {
-            console.warn("OS-Native Geolocation failed. Trying Geo-IP fallback...", err);
+            console.warn("OS-Native Geolocation failed; no location this time.", err);
         }
     }
-    
-    // 3. Try Geo-IP fallback
-    await trackLocationViaIp();
+    // No geo-IP fallback (revision DT2-9 / DT-8): it sent the employee's IP
+    // to three outside services and stored city centroids shared by several
+    // people as if they were GPS (40-56 % of all points).
 }
 
-async function trackLocationViaIp() {
-    // Attempt freeipapi.com first
-    try {
-        console.log("Trying freeipapi.com...");
-        const res = await fetch('https://freeipapi.com/api/json');
-        const data = await res.json();
-        if (data && (typeof data.latitude === 'number' || typeof data.latitude === 'string') && (typeof data.longitude === 'number' || typeof data.longitude === 'string')) {
-            const lat = parseFloat(data.latitude);
-            const lng = parseFloat(data.longitude);
-            if (!isNaN(lat) && !isNaN(lng)) {
-                console.log(`GPS Location captured via freeipapi.com: ${lat}, ${lng}`);
-                await sendLocationToServer(lat, lng);
-                return;
-            }
-        }
-        console.warn("freeipapi.com did not return valid latitude/longitude coordinates.");
-    } catch (e) {
-        console.error("Failed to track location via freeipapi.com:", e);
-    }
-
-    // Attempt ipwho.is second
-    try {
-        console.log("Trying ipwho.is...");
-        const res = await fetch('https://ipwho.is/');
-        const data = await res.json();
-        if (data && data.success && (typeof data.latitude === 'number' || typeof data.latitude === 'string') && (typeof data.longitude === 'number' || typeof data.longitude === 'string')) {
-            const lat = parseFloat(data.latitude);
-            const lng = parseFloat(data.longitude);
-            if (!isNaN(lat) && !isNaN(lng)) {
-                console.log(`GPS Location captured via ipwho.is: ${lat}, ${lng}`);
-                await sendLocationToServer(lat, lng);
-                return;
-            }
-        }
-        console.warn("ipwho.is did not return valid latitude/longitude coordinates.");
-    } catch (e) {
-        console.error("Failed to track location via ipwho.is:", e);
-    }
-
-    // Attempt ipapi.co third (original fallback)
-    try {
-        console.log("Trying ipapi.co...");
-        const res = await fetch('https://ipapi.co/json/');
-        const data = await res.json();
-        if (data && (typeof data.latitude === 'number' || typeof data.latitude === 'string') && (typeof data.longitude === 'number' || typeof data.longitude === 'string')) {
-            const lat = parseFloat(data.latitude);
-            const lng = parseFloat(data.longitude);
-            if (!isNaN(lat) && !isNaN(lng)) {
-                console.log(`GPS Location captured via ipapi.co: ${lat}, ${lng}`);
-                await sendLocationToServer(lat, lng);
-                return;
-            }
-        }
-        console.warn("ipapi.co did not return valid latitude/longitude coordinates.");
-    } catch (e) {
-        console.error("Failed to track location via ipapi.co:", e);
-    }
-
-    console.error("All Geo-IP location services failed.");
-}
-
-/**
- * Queue a point for later. The server accepts captured_at on backfill, so a
- * late-synced backlog keeps its real timing instead of masquerading as live.
- */
 async function bufferLocation(latitude, longitude, capturedAt) {
     if (!offlineDb) return;
     try {
@@ -2599,6 +2777,7 @@ async function initiateWebRTCStream() {
         });
 
         isStreaming = true;
+        reportScreenViewed();
 
         // Poll for SDP Answer
         let answerPollAttempts = 0;
@@ -2613,6 +2792,7 @@ async function initiateWebRTCStream() {
                 console.warn("WebRTC: Handshake timed out waiting for answer.");
                 clearInterval(answerPollInterval);
                 isStreaming = false;
+                reportScreenViewed();
                 return;
             }
 
@@ -2641,6 +2821,7 @@ async function initiateWebRTCStream() {
 function stopWebRTCStream() {
     console.log("WebRTC: Terminating WebRTC screen stream...");
     isStreaming = false;
+    reportScreenViewed();
     if (webrtcPeerConnection) {
         try { webrtcPeerConnection.close(); } catch(e){}
         webrtcPeerConnection = null;
@@ -2808,7 +2989,7 @@ async function checkDistractions() {
     if (!isTracking || !focusActive) return;
 
     try {
-        const activeWin = await window.electronAPI.getActiveWindow();
+        const activeWin = (await activeWindowInfo()).title;
         if (activeWin) {
             const titleLower = activeWin.toLowerCase();
             let isDistracted = false;
@@ -2846,7 +3027,7 @@ async function checkDistractions() {
 
 function playFocusWarningBeep() {
     try {
-        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const audioCtx = sharedAudioContext();
         const oscillator = audioCtx.createOscillator();
         const gainNode = audioCtx.createGain();
         
@@ -2876,6 +3057,44 @@ function playFocusWarningBeep() {
     }
 }
 
+// Remote commands from the viewer. They arrive with should-stream and with
+// stream-frame (the server hands the queue to whichever asks first); the
+// stream-frame answer used to be ignored, so most clicks were lost (revision
+// DT2-7). A click goes to the screen being watched, by its share of that
+// screen; the main process maps it to that display (revision DT2-8).
+function handleRemoteCommands(commands) {
+    if (!Array.isArray(commands)) return;
+    commands.forEach((cmd) => {
+        if (cmd.type === 'switch_screen') {
+            console.log(`WebRTC Remote Command: Switch screen to index ${cmd.screen}`);
+            activeScreenIndex = parseInt(cmd.screen);
+            if (isStreaming) {
+                initiateWebRTCStream(); // Restart stream with the new screen
+            }
+        } else if (cmd.type === 'click') {
+            const target = {
+                screen: activeScreenIndex || 0,
+                xPercent: Math.min(1, Math.max(0, parseFloat(cmd.x_percent) || 0)),
+                yPercent: Math.min(1, Math.max(0, parseFloat(cmd.y_percent) || 0)),
+            };
+            console.log(`WebRTC Remote Click on screen ${target.screen} at ${target.xPercent}, ${target.yPercent}`);
+            if (window.electronAPI && window.electronAPI.simulateMouseClick) {
+                window.electronAPI.simulateMouseClick(target);
+            }
+        }
+    });
+}
+
+// Tell the main process whether the screen is being watched (live view or
+// its frame fallback), so it can show the indicator (revision DT-8).
+let screenViewedReported = false;
+function reportScreenViewed() {
+    const viewed = !!(isTracking && (streamActive || isStreaming));
+    if (viewed === screenViewedReported) return;
+    screenViewedReported = viewed;
+    if (window.electronAPI && window.electronAPI.setScreenViewed) window.electronAPI.setScreenViewed(viewed);
+}
+
 function startMjpegStream() {
     if (streamInterval) return;
     console.log("MJPEG Fallback Stream: Starting high-frequency frame capture...");
@@ -2894,10 +3113,12 @@ function startMjpegStream() {
             }
             
             if (frames.length > 0) {
-                await fetchWithAuth(`${API_BASE}/tracking/stream-frame`, {
+                const res = await fetchWithAuth(`${API_BASE}/tracking/stream-frame`, {
                     method: 'POST',
                     body: JSON.stringify({ frames: frames })
                 });
+                const data = res && res.ok ? await res.json().catch(() => null) : null;
+                if (data) handleRemoteCommands(data.remote_commands);
             }
         } catch(e) {
             console.error("MJPEG Frame upload failed:", e);
@@ -2945,9 +3166,23 @@ function stopTrackerReminder() {
     }
 }
 
+// One AudioContext for every sound (revision H9). A new one per chime, every
+// 30 s while not tracking, was never closed: after about 50 Chromium refuses
+// more, the chimes went silent, and memory grew to 1.5 GB over an idle day.
+let audioCtxShared = null;
+function sharedAudioContext() {
+    if (!audioCtxShared || audioCtxShared.state === 'closed') {
+        audioCtxShared = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    if (audioCtxShared.state === 'suspended' && audioCtxShared.resume) {
+        audioCtxShared.resume().catch(() => {});
+    }
+    return audioCtxShared;
+}
+
 function playReminderChime() {
     try {
-        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const audioCtx = sharedAudioContext();
         const oscillator = audioCtx.createOscillator();
         const gainNode = audioCtx.createGain();
         

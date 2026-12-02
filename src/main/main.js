@@ -1,6 +1,17 @@
-const { app, BrowserWindow, ipcMain, powerMonitor, screen, desktopCapturer, Tray, Menu, dialog, nativeImage, safeStorage, systemPreferences, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, powerMonitor, screen, desktopCapturer, Tray, Menu, dialog, nativeImage, safeStorage, systemPreferences, shell, Notification } = require('electron');
 const path = require('path');
 const fs = require('fs');
+
+// The fuses switch off --inspect and ELECTRON_RUN_AS_NODE, but Chromium's own
+// remote-debugging switches are not fuses: they would let anyone with the PC
+// open DevTools on the tracker, read its token and fake activity (revision
+// DT-6). A packaged app refuses to run with them.
+function hasDebugSwitch(argv) {
+    return argv.some((a) => /^--remote-debugging-(port|pipe|address)\b/.test(a) || /^--remote-allow-origins\b/.test(a));
+}
+if (app.isPackaged && hasDebugSwitch(process.argv)) {
+    app.exit(1);
+}
 const { exec: _rawExec } = require('child_process');
 
 // Track every spawned native child process (PowerShell helpers, etc.) so they
@@ -20,35 +31,75 @@ const { autoUpdater } = require('electron-updater');
 let mainWindow;
 let distractionLockActive = false;
 let tray = null;
-let config = { API_BASE: 'http://localhost:8000/api' }; // Default fallback
+let config = { API_BASE: 'http://localhost:8000/api' }; // Default fallback, development only
+let configMissing = false;
 let authSessionToken = null;
 let isQuitting = false;
 let isTracking = false;   // mirrored from the renderer (counter running or not)
 let appLocale = 'ar';     // mirrored from the renderer UI language (for native dialogs)
 
-let activeWindowTitle = 'Unknown Window';
+let activeWindow = { app: '', title: 'Unknown Window' };
 let windowTrackerProcess = null;
+
+/**
+ * One line from window-tracker.exe: "<process>\t<title>" (2.0.0), or just the
+ * title from an older helper.
+ */
+function parseTrackerLine(line) {
+    const text = String(line || '').replace(/[\r\n]+/g, '');   // keep the tab of an empty title
+    const tab = text.indexOf('\t');
+    if (tab === -1) return { app: '', title: text.trim() || 'Unknown Window' };
+    return { app: text.slice(0, tab).trim(), title: text.slice(tab + 1).trim() || 'Unknown Window' };
+}
+
+/**
+ * Where the helper really is. Packed into app.asar it can't be executed, so
+ * every Windows PC reported "Unknown Window" (revision DT-3 / H5): it ships
+ * unpacked (asarUnpack) and is started from there.
+ */
+function windowTrackerPath() {
+    return path.join(__dirname, 'window-tracker.exe').replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
+}
+
+/**
+ * The unpacked helper is outside the asar integrity check, so its SHA-256 is
+ * compared with the one packed inside the asar (written at build time) before
+ * it is started. A mismatch falls back to the PowerShell path.
+ */
+function windowTrackerIsGenuine(trackerPath) {
+    try {
+        const expected = fs.readFileSync(path.join(__dirname, 'window-tracker.sha256'), 'utf8').trim().toLowerCase();
+        const actual = require('crypto').createHash('sha256').update(fs.readFileSync(trackerPath)).digest('hex');
+        return expected.length === 64 && expected === actual;
+    } catch (err) {
+        return false;
+    }
+}
 
 function startWindowTracker() {
     if (process.platform !== 'win32') return;
     
     try {
-        const trackerPath = path.join(__dirname, 'window-tracker.exe');
-        if (fs.existsSync(trackerPath)) {
+        const trackerPath = windowTrackerPath();
+        if (fs.existsSync(trackerPath) && windowTrackerIsGenuine(trackerPath)) {
             const { spawn } = require('child_process');
             windowTrackerProcess = spawn(trackerPath, [], {
                 stdio: ['ignore', 'pipe', 'ignore']
             });
 
             windowTrackerProcess.stdout.on('data', (data) => {
-                const line = data.toString('utf8').trim();
-                if (line) {
-                    activeWindowTitle = line;
+                // A chunk can hold several lines; the last one is current.
+                const lines = data.toString('utf8').split(/\r?\n/).filter((l) => l.trim());
+                if (lines.length) {
+                    activeWindow = parseTrackerLine(lines[lines.length - 1]);
                 }
             });
 
             windowTrackerProcess.on('error', (err) => {
                 console.error('❌ Window tracker process error:', err);
+                // Without this the dead helper still looked alive and the
+                // PowerShell fallback never ran.
+                windowTrackerProcess = null;
             });
 
             windowTrackerProcess.on('exit', (code) => {
@@ -59,7 +110,7 @@ function startWindowTracker() {
                 }
             });
         } else {
-            console.warn('⚠️ window-tracker.exe not found at:', trackerPath);
+            console.warn('⚠️ window-tracker.exe missing or not the shipped build, using PowerShell:', trackerPath);
         }
     } catch (err) {
         console.error('❌ Failed to spawn window-tracker.exe:', err);
@@ -135,9 +186,11 @@ function loadConfig() {
             console.log('✅ Config loaded successfully. API_BASE:', config.API_BASE);
         } else {
             console.warn('⚠️ env.json not found. Using default localhost.');
+            configMissing = true;
         }
     } catch (err) {
         console.error('❌ Failed to load env.json:', err);
+        configMissing = true;
     }
 }
 
@@ -163,6 +216,27 @@ function createWindow() {
     });
 
     mainWindow.loadFile(path.join(__dirname, '../renderer/views/login.html'));
+
+    // A crashed or hung page stopped tracking while the window still looked
+    // alive, and could leave the focus trap on (revision DT2-12). Reload it:
+    // the next start closes the interrupted session at its last heartbeat.
+    mainWindow.webContents.on('render-process-gone', (_event, details) => {
+        console.error('❌ Tracker page gone:', details && details.reason);
+        distractionLockActive = false;
+        if (isQuitting) return;
+        setTimeout(() => {
+            if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.reload();
+        }, 1000);
+    });
+    let unresponsiveTimer = null;
+    mainWindow.on('unresponsive', () => {
+        unresponsiveTimer = setTimeout(() => {
+            if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.forcefullyCrashRenderer();
+        }, 30000);
+    });
+    mainWindow.on('responsive', () => {
+        clearTimeout(unresponsiveTimer);
+    });
 
     // Distraction-lock focus trap: while a distraction warning is active the
     // window must stay in front and cannot be clicked behind. Any attempt to
@@ -237,7 +311,7 @@ function createWindow() {
     });
 }
 
-function createTray() {
+function trayIcon() {
     let icon;
     if (process.platform === 'win32') {
         const iconPath = path.join(__dirname, '../../assets/icon.ico');
@@ -250,7 +324,11 @@ function createTray() {
             icon.setTemplateImage(true); // Automatically adapt to Light/Dark menu bar theme
         }
     }
-    tray = new Tray(icon);
+    return icon;
+}
+
+function createTray() {
+    tray = new Tray(trayIcon());
     
     const contextMenu = Menu.buildFromTemplate([
         { 
@@ -296,11 +374,8 @@ if (process.platform === 'win32') {
  * a self-hosted API_BASE is covered without editing this list.
  */
 function allowedConnectOrigins() {
-    const origins = new Set([
-        'https://freeipapi.com',   // geo-IP fallbacks used by getNativeLocation
-        'https://ipapi.co',
-        'https://ipwho.is',
-    ]);
+    // No geo-IP services any more (revision DT2-9 / DT-8).
+    const origins = new Set();
 
     try {
         if (config && config.API_BASE) {
@@ -422,6 +497,14 @@ function registerPowerLifecycle() {
 
 app.whenReady().then(() => {
     loadConfig();        // Load API config first
+
+    // A packaged app without its env.json silently talked to localhost and
+    // recorded nothing (revision DT2-19). Say so and stop instead.
+    if (configMissing && app.isPackaged) {
+        dialog.showErrorBox('Omega Tracker', 'The app configuration (env.json) is missing or unreadable. Please reinstall Omega Tracker.');
+        app.exit(1);
+        return;
+    }
 
     // Auto-approve Geolocation, Media, and Display Capture permissions for the app
     const { session } = require('electron');
@@ -649,7 +732,7 @@ ipcMain.handle('get-idle-time', () => {
 ipcMain.handle('get-active-window', () => {
     if (process.platform === 'win32') {
         if (windowTrackerProcess && !windowTrackerProcess.killed) {
-            return activeWindowTitle;
+            return activeWindow;
         }
         // Self-Healing Fallback: If the compiled helper is missing or crashed, use PowerShell as backup
         return new Promise((resolve) => {
@@ -660,25 +743,23 @@ using System.Runtime.InteropServices;
 public class Win32 {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder text, int count);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 }
 ';
 $hwnd = [Win32]::GetForegroundWindow();
 $sb = New-Object System.Text.StringBuilder 512;
 [Win32]::GetWindowText($hwnd, $sb, 512) | Out-Null;
-$sb.ToString()
+$procId = 0; [Win32]::GetWindowThreadProcessId($hwnd, [ref]$procId) | Out-Null;
+$name = ''; try { $name = (Get-Process -Id $procId -ErrorAction Stop).ProcessName } catch {}
+$name + [char]9 + $sb.ToString()
 `;
             try {
                 const base64 = Buffer.from(psScript, 'utf-16le').toString('base64');
                 exec(`powershell -NoProfile -NonInteractive -EncodedCommand ${base64}`, (error, stdout) => {
-                    if (error) {
-                        resolve('Unknown Window');
-                    } else {
-                        const title = stdout ? stdout.trim() : '';
-                        resolve(title || 'Unknown Window');
-                    }
+                    resolve(error ? parseTrackerLine('') : parseTrackerLine(stdout));
                 });
             } catch (err) {
-                resolve('Unknown Window');
+                resolve(parseTrackerLine(''));
             }
         });
     } else {
@@ -696,16 +777,16 @@ $sb.ToString()
                 try
                     if procName is "Google Chrome" then
                         tell application "Google Chrome" to set resVal to title of active tab of window 1
-                        return "Google Chrome - " & resVal
+                        return "Google Chrome" & tab & resVal
                     else if procName is "Safari" then
                         tell application "Safari" to set resVal to name of current tab of window 1
-                        return "Safari - " & resVal
+                        return "Safari" & tab & resVal
                     else if procName is "Microsoft Edge" then
                         tell application "Microsoft Edge" to set resVal to title of active tab of window 1
-                        return "Microsoft Edge - " & resVal
+                        return "Microsoft Edge" & tab & resVal
                     else if procName is "Brave Browser" then
                         tell application "Brave Browser" to set resVal to title of active tab of window 1
-                        return "Brave Browser - " & resVal
+                        return "Brave Browser" & tab & resVal
                     else
                         error
                     end if
@@ -717,23 +798,20 @@ $sb.ToString()
                             set winTitle to ""
                         end try
                         if winTitle is not "" then
-                            return procName & " - " & winTitle
+                            return procName & tab & winTitle
                         else
-                            return procName
+                            return procName & tab & procName
                         end if
                     end tell
                 end try`;
                 const escapedScript = script.replace(/'/g, "'\\''");
+                // "<app>\t<title>", like the Windows helper (revision H5).
                 exec(`osascript -e '${escapedScript}'`, (error, stdout) => {
-                    if (error) {
-                        resolve('Unknown Window');
-                    } else {
-                        resolve(stdout ? stdout.trim() : 'Unknown Window');
-                    }
+                    resolve(error ? parseTrackerLine('') : parseTrackerLine(stdout));
                 });
             } else {
                 // Linux fallback for now
-                resolve('Unknown Window (Not Supported OS)');
+                resolve({ app: '', title: 'Unknown Window (Not Supported OS)' });
             }
         });
     }
@@ -820,6 +898,14 @@ ipcMain.on('navigate-to', (event, page) => {
 // Optional: Send API_BASE to renderer on demand
 ipcMain.handle('get-api-base', () => config.API_BASE);
 
+// Who is calling, sent with every API request (revision DT2-10): the server
+// could not tell which PCs or versions misbehaved.
+ipcMain.handle('get-client-info', () => ({
+    version: app.getVersion(),
+    platform: process.platform,
+    osRelease: require('os').release(),
+}));
+
 // Secure Identity Token Storage (with safeStorage encryption on disk)
 const secureTokenPath = path.join(app.getPath('userData'), 'session_token.enc');
 
@@ -897,6 +983,88 @@ ipcMain.on('clear-token', () => {
 // tracking is currently running (hide & keep tracking) or not (ask the user).
 ipcMain.on('set-tracking-active', (event, active) => {
     isTracking = !!active;
+    if (!isTracking) setScreenViewed(false);
+});
+
+// ---------------------------------------------------------------------------
+// "Your screen is being viewed" (revision DT-8). Live view and remote clicks
+// used to run with nothing on screen. While someone watches: a red tray icon
+// with that tooltip, and a small always-on-top badge that is left out of the
+// stream itself. A remote click raises an OS notification from here, so the
+// page can't skip it. The viewer is not named.
+// ---------------------------------------------------------------------------
+const VIEWED_TEXT = {
+    en: { viewed: 'Your screen is being viewed', click: 'A remote click was made on your screen' },
+    ar: { viewed: 'تتم مشاهدة شاشتك الآن', click: 'تم إجراء نقرة عن بُعد على شاشتك' },
+};
+let screenViewed = false;
+let viewedBadge = null;
+let lastClickNoticeAt = 0;
+
+function viewedText(key) {
+    return (VIEWED_TEXT[appLocale] || VIEWED_TEXT.en)[key];
+}
+
+/** A filled red dot, drawn in code (BGRA, as nativeImage.createFromBitmap expects). */
+function redDotBitmap(size) {
+    const buf = Buffer.alloc(size * size * 4);
+    const r = size / 2;
+    for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+            const inside = (x + 0.5 - r) ** 2 + (y + 0.5 - r) ** 2 <= (r - 0.5) ** 2;
+            const i = (y * size + x) * 4;
+            buf[i] = 0x2b; buf[i + 1] = 0x2b; buf[i + 2] = 0xe5; buf[i + 3] = inside ? 255 : 0;
+        }
+    }
+    return buf;
+}
+
+function showViewedBadge() {
+    if (viewedBadge && !viewedBadge.isDestroyed()) return;
+    const area = screen.getPrimaryDisplay().workArea;
+    viewedBadge = new BrowserWindow({
+        width: 260, height: 34,
+        x: area.x + area.width - 270, y: area.y + 10,
+        frame: false, resizable: false, movable: false, focusable: false,
+        skipTaskbar: true, alwaysOnTop: true, show: false,
+        webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, javascript: false },
+    });
+    viewedBadge.setAlwaysOnTop(true, 'screen-saver');
+    viewedBadge.setContentProtection(true);      // not in the stream it announces
+    viewedBadge.setIgnoreMouseEvents(true);       // never in the way
+    const dir = appLocale === 'ar' ? 'rtl' : 'ltr';
+    const html = `<!doctype html><html dir="${dir}"><body style="margin:0;font:600 13px system-ui,sans-serif;background:#c62828;color:#fff;display:flex;align-items:center;justify-content:center;height:34px">● ${viewedText('viewed')}</body></html>`;
+    viewedBadge.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+    viewedBadge.once('ready-to-show', () => viewedBadge && !viewedBadge.isDestroyed() && viewedBadge.showInactive());
+}
+
+function setScreenViewed(viewed) {
+    if (viewed === screenViewed) return;
+    screenViewed = viewed;
+    if (tray) {
+        try {
+            tray.setImage(viewed ? nativeImage.createFromBitmap(redDotBitmap(16), { width: 16, height: 16 }) : trayIcon());
+            tray.setToolTip(viewed ? viewedText('viewed') : 'Omega Tracker');
+        } catch (e) { console.warn('Tray indicator failed:', e); }
+    }
+    if (viewed) {
+        showViewedBadge();
+    } else if (viewedBadge && !viewedBadge.isDestroyed()) {
+        viewedBadge.destroy();
+        viewedBadge = null;
+    }
+}
+
+function notifyRemoteClick() {
+    if (Date.now() - lastClickNoticeAt < 10000) return;   // one per burst of clicks
+    lastClickNoticeAt = Date.now();
+    try {
+        if (Notification.isSupported()) new Notification({ title: 'Omega Tracker', body: viewedText('click') }).show();
+    } catch (e) { console.warn('Remote-click notification failed:', e); }
+}
+
+ipcMain.on('set-screen-viewed', (event, viewed) => {
+    setScreenViewed(!!viewed);
 });
 
 // Renderer mirrors the current UI language so native dialogs match it.
@@ -1078,40 +1246,82 @@ $hwnd = [Win32Close]::GetForegroundWindow();
  * caller away from arbitrary command execution as the signed-in user. Validate
  * at the sink, where the guarantee has to hold.
  */
-function sanitizeClickCoordinate(value, upperBound) {
+function sanitizeClickCoordinate(value, lowerBound, upperBound) {
     // Deliberately no coercion. Number(null), Number([]) and Number('') are all
     // 0, so a coercing check would turn a caller bug — or a crafted payload —
     // into a silent click at the origin. The only caller sends real numbers.
     if (typeof value !== 'number' || !Number.isFinite(value)) return null;
 
     const rounded = Math.round(value);
-    if (rounded < 0) return 0;
+    if (rounded < lowerBound) return lowerBound;
     if (rounded > upperBound) return upperBound;
     return rounded;
 }
 
-ipcMain.handle('simulate-mouse-click', (event, payload) => {
-    const { width, height } = screen.getPrimaryDisplay().size;
-    const x = sanitizeClickCoordinate(payload && payload.x, width);
-    const y = sanitizeClickCoordinate(payload && payload.y, height);
+/**
+ * A share of a display ([0, 1] each way) as a point in that display, in DIP
+ * (revision DT2-8). The click used to be scaled to the primary display's
+ * size whatever screen was being watched.
+ */
+function clickPointOnDisplay(bounds, xPercent, yPercent) {
+    const clamp = (v) => Math.min(1, Math.max(0, v));
+    return {
+        x: Math.round(bounds.x + clamp(xPercent) * Math.max(0, bounds.width - 1)),
+        y: Math.round(bounds.y + clamp(yPercent) * Math.max(0, bounds.height - 1)),
+    };
+}
 
-    if (x === null || y === null) {
-        console.warn('⚠️ Rejected simulate-mouse-click with non-numeric coordinates:', payload);
-        return Promise.resolve(false);
+/** The display behind live-view screen number `index` (desktopCapturer order). */
+async function displayForScreenIndex(index) {
+    const displays = screen.getAllDisplays();
+    try {
+        const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
+        const source = sources[index];
+        const match = source && displays.find((d) => String(d.id) === String(source.display_id));
+        if (match) return match;
+    } catch (err) {
+        console.warn('Could not map the live-view screen to a display:', err);
     }
+    return displays[index] || screen.getPrimaryDisplay();
+}
+
+ipcMain.handle('simulate-mouse-click', async (event, payload) => {
+    const xPercent = payload && payload.xPercent;
+    const yPercent = payload && payload.yPercent;
+    const index = payload && Number.isInteger(payload.screen) && payload.screen >= 0 ? payload.screen : 0;
+    if (typeof xPercent !== 'number' || !Number.isFinite(xPercent) || typeof yPercent !== 'number' || !Number.isFinite(yPercent)) {
+        console.warn('⚠️ Rejected simulate-mouse-click with non-numeric coordinates:', payload);
+        return false;
+    }
+
+    notifyRemoteClick();
+    const display = await displayForScreenIndex(index);
+    let point = clickPointOnDisplay(display.bounds, xPercent, yPercent);
+    // Windows moves the cursor in physical pixels; macOS works in points.
+    if (process.platform === 'win32' && screen.dipToScreenPoint) {
+        point = screen.dipToScreenPoint(point);
+    }
+    // Screens left of or above the main one have negative coordinates; the
+    // point is already inside its display, this only guarantees plain numbers
+    // reach the script.
+    const x = sanitizeClickCoordinate(point.x, -1e6, 1e6);
+    const y = sanitizeClickCoordinate(point.y, -1e6, 1e6);
+    if (x === null || y === null) return false;
 
     return new Promise((resolve) => {
         if (process.platform === 'win32') {
             const psScript = `
-[void][System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms');
-[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(${x}, ${y});
 Add-Type -TypeDefinition '
 using System;
 using System.Runtime.InteropServices;
 public class Win32Mouse {
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(int flags, int dx, int dy, int cButtons, int info);
 }
 ';
+[Win32Mouse]::SetProcessDPIAware() | Out-Null;   # physical pixels on scaled displays
+[Win32Mouse]::SetCursorPos(${x}, ${y}) | Out-Null;
 [Win32Mouse]::mouse_event(0x0002, 0, 0, 0, 0); # MOUSEEVENTF_LEFTDOWN
 [Win32Mouse]::mouse_event(0x0004, 0, 0, 0, 0); # MOUSEEVENTF_LEFTUP
 `;

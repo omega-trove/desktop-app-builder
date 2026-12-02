@@ -7,6 +7,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // Get only API_BASE
     getApiBase: () => ipcRenderer.invoke('get-api-base'),
 
+    // App version and OS, for the X-Client-* headers
+    getClientInfo: () => ipcRenderer.invoke('get-client-info'),
+
     // Secure Token Storage
     getToken: () => ipcRenderer.invoke('get-token'),
     setToken: (token) => ipcRenderer.send('set-token', token),
@@ -25,7 +28,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getNativeLocation: () => ipcRenderer.invoke('get-native-location'),
     minimizeActiveWindow: () => ipcRenderer.invoke('minimize-active-window'),
     closeActiveWindow: () => ipcRenderer.invoke('close-active-window'),
-    simulateMouseClick: (x, y) => ipcRenderer.invoke('simulate-mouse-click', { x, y }),
+    // { screen, xPercent, yPercent }: a share of the watched screen (revision DT2-8)
+    simulateMouseClick: (target) => ipcRenderer.invoke('simulate-mouse-click', target),
 
     // macOS permission pre-flight (no-ops on Windows/Linux)
     checkMacPermissions: () => ipcRenderer.invoke('check-mac-permissions'),
@@ -46,6 +50,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // Mirror the counter (running/stopped) state to the main process so it can
     // decide the close behaviour (hide-and-keep-tracking vs. ask-to-exit).
     setTrackingActive: (active) => ipcRenderer.send('set-tracking-active', active),
+    // Live view running or not: drives the on-screen indicator (revision DT-8)
+    setScreenViewed: (viewed) => ipcRenderer.send('set-screen-viewed', viewed),
 
     // Main asks the renderer to flush its offline queue before a full exit.
     onFlushAndQuit: (callback) => ipcRenderer.on('flush-and-quit', callback),

@@ -12,11 +12,11 @@ const { createFakeDb } = require('./helpers/fake-idb');
 
 function loadStopHelpers(db) {
     const src = readSource();
-    const idb = slice(src, 'function idbRequest', 'function assertItemLevelFailure');
+    const idb = slice(src, 'function idbRequest', 'async function assertItemLevelFailure');
     const saver = slice(src, 'async function saveOfflineStop', '\n}');
 
     const factory = new Function('offlineDb', 'console', `
-        ${idb.slice(0, idb.lastIndexOf('function assertItemLevelFailure'))}
+        ${idb.slice(0, idb.lastIndexOf('async function assertItemLevelFailure'))}
         ${saver}
         return { saveOfflineStop, idbRequest, putInto };
     `);

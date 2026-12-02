@@ -12,15 +12,16 @@ const { createFakeDb } = require('./helpers/fake-idb');
 
 function loadRecovery(db, { stopFails = false, dbUsable = true } = {}) {
     const src = readSource();
-    const idb = slice(src, 'function idbRequest', 'function assertItemLevelFailure');
+    const idb = slice(src, 'function idbRequest', 'async function assertItemLevelFailure');
     const mirror = slice(src, 'const ACTIVE_SESSION_KEY', '// Awaited by stopTracking');
     const saver = slice(src, 'async function saveOfflineStop', '\n}');
 
-    const state = { posts: [], warnings: 0 };
+    const state = { posts: [], warnings: 0, order: [] };
 
     const factory = new Function('offlineDb', 'state', 'dbUsable', `
         const console = { warn() { state.warnings++; }, error() {}, log() {} };
         const API_BASE = 'https://example.test/api';
+        const clientNowEpoch = () => 1700000000;
         const offlineDbReady = Promise.resolve(dbUsable);
         let timeLogId = null;
         let currentSessionSeconds = 0;
@@ -28,12 +29,14 @@ function loadRecovery(db, { stopFails = false, dbUsable = true } = {}) {
         const clearInterval = () => {};
         const setTimeout = (fn, ms) => globalThis.setTimeout(fn, ms);
         const clearTimeout = (t) => globalThis.clearTimeout(t);
+        const flushOfflineQueue = async () => { state.order.push('flush'); };
         const fetchWithAuth = async (url, opts) => {
+            state.order.push('stop');
             state.posts.push({ url, body: JSON.parse(opts.body) });
             if (${stopFails}) throw new Error('offline');
             return { ok: true };
         };
-        ${idb.slice(0, idb.lastIndexOf('function assertItemLevelFailure'))}
+        ${idb.slice(0, idb.lastIndexOf('async function assertItemLevelFailure'))}
         ${mirror.slice(0, mirror.lastIndexOf('// Awaited by stopTracking'))}
         ${saver}
         return { recoverInterruptedSession, writeActiveSession, clearActiveSession,
@@ -65,8 +68,21 @@ test('an interrupted server session is closed at its last heartbeat', async () =
     assert.strictEqual(state.posts[0].body.total_seconds, 1500);
     assert.strictEqual(state.posts[0].body.ended_at, '2026-08-20T09:30:00.000Z',
         'it ended when the heartbeat stopped, not when we noticed');
+    assert.strictEqual(state.posts[0].body.client_now_epoch, 1700000000, 'the PC clock goes along (revision DL-5)');
     assert.deepStrictEqual(db.stores.active_session, [], 'the marker is consumed');
     assert.deepStrictEqual(db.stores.offline_stops, [], 'no queue entry needed, it went straight through');
+});
+
+test('the queued evidence goes before the recovery stop (revision H2)', async () => {
+    const db = createFakeDb({
+        active_session: [{ id: 'current', time_log_id: 77, total_seconds: 1500, updated_at: '2026-08-20T09:30:00.000Z' }],
+        offline_stops: [],
+    });
+    const { api, state } = loadRecovery(db);
+
+    await api.recoverInterruptedSession();
+
+    assert.deepStrictEqual(state.order, ['flush', 'stop']);
 });
 
 test('if the server cannot be reached the stop is queued with the real end time', async () => {

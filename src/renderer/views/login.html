@@ -192,6 +192,15 @@
             transform: translateY(0);
         }
 
+        .link-btn {
+            background: none;
+            color: inherit;
+            text-decoration: underline;
+            margin-top: 8px;
+            opacity: 0.8;
+            box-shadow: none;
+        }
+        .link-btn:hover { background: none; transform: none; box-shadow: none; opacity: 1; }
         .error-msg {
             color: #ef4444;
             font-size: 13px;
@@ -269,6 +278,17 @@
         </div>
 
         <button id="loginBtn" data-i18n="login_title">Sign In</button>
+
+        <!-- Second step for accounts with two-factor authentication (revision DT-13) -->
+        <div id="twoFactorStep" hidden>
+            <div class="form-group">
+                <label for="twoFactorCode" id="twoFactorLabel" data-i18n="two_factor_prompt">Enter the 6-digit code from your authenticator app</label>
+                <input type="text" id="twoFactorCode" inputmode="numeric" autocomplete="one-time-code" maxlength="32">
+            </div>
+            <button id="verifyBtn" data-i18n="verify_btn">Verify</button>
+            <button id="useRecoveryBtn" class="link-btn" type="button" data-i18n="use_recovery_code">Use a recovery code instead</button>
+        </div>
+
         <div class="error-msg" id="errorMsg" data-i18n="invalid_credentials">Invalid credentials.</div>
     </div>
 

@@ -1,68 +1,125 @@
 name: Build Desktop App
 
+# Every push runs the tests. The Windows job then compiles and signs the
+# window helper, records its checksum (checked by the app before it starts the
+# helper), and builds the signed installer, which it uploads as an artifact.
+# Publishing to https://hrm.omegatrack.ai/downloads/desktop/ (the update feed)
+# is a separate, manual step: see RELEASING.md.
+
 on:
   push:
     branches:
       - main
       - master
+      - 'release/**'
+    tags:
+      - 'v*'
   workflow_dispatch: # Allows manual trigger from GitHub web interface
 
+permissions:
+  contents: read
+
 jobs:
-  build:
-    name: Build ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-
-    strategy:
-      matrix:
-        os: [macos-latest, windows-latest]
-
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: 'npm'
           cache-dependency-path: './package-lock.json'
 
-      - name: Setup .NET (Windows)
-        if: matrix.os == 'windows-latest'
-        uses: actions/setup-dotnet@v4
+      - run: npm ci
+      - run: npm test
+
+  windows:
+    name: Windows installer
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
         with:
-          dotnet-version: '8.0.x'
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: './package-lock.json'
 
-      - name: Install Microsoft Sign CLI (Windows)
-        if: matrix.os == 'windows-latest'
+      - run: npm ci
+
+      - name: Compile the window helper
+        shell: pwsh
         run: |
-          dotnet tool install --global --prerelease sign || dotnet tool install --global sign || true
-          echo "$HOME/.dotnet/tools" >> $GITHUB_PATH
-        shell: bash
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /optimize+ /target:exe `
+            /out:src\main\window-tracker.exe src\main\window-tracker.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Install Dependencies
+      # Signed before its checksum is taken: signing changes the file.
+      - name: Sign the window helper
+        uses: azure/trusted-signing-action@v0.5.1
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: https://eus.codesigning.azure.net/
+          trusted-signing-account-name: omegatrove-signing
+          certificate-profile-name: omegatrove-public
+          files-folder: src\main
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Record the helper's checksum
+        shell: pwsh
         run: |
-          npm ci
+          (Get-FileHash src\main\window-tracker.exe -Algorithm SHA256).Hash.ToLower() |
+            Set-Content -NoNewline -Encoding ascii src\main\window-tracker.sha256
 
-      - name: Build and Package App
+      - name: Build the signed installer
         env:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-        run: |
-          if [ "$RUNNER_OS" == "Windows" ]; then
-            npx electron-builder --win --publish never
-          else
-            npx electron-builder --mac --publish never
-          fi
-        shell: bash
+        run: npx electron-builder --win --publish never
 
-      - name: Upload Artifacts
+      - name: Upload the installer and update files
         uses: actions/upload-artifact@v4
         with:
-          name: omega-tracker-${{ matrix.os }}
+          name: omega-tracker-windows
           path: |
             dist/*.exe
+            dist/*.exe.blockmap
+            dist/latest.yml
+          if-no-files-found: error
+
+  mac:
+    name: macOS build (unsigned, not published)
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: './package-lock.json'
+
+      - run: npm ci
+
+      - name: Build
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --mac --publish never
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: omega-tracker-mac
+          path: |
             dist/*.dmg
             dist/*.zip
           if-no-files-found: error

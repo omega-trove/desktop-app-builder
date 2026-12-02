@@ -8,6 +8,7 @@ const KEY_FIELDS = {
     offline_activities: 'id',
     offline_stops: 'time_log_id',
     offline_sessions: 'client_id',
+    dead_letter: 'dl_id',
 };
 
 function createFakeDb(initial = {}) {
@@ -61,6 +62,9 @@ function createFakeDb(initial = {}) {
                             ops.push(() => {
                                 const kf = keyField(name);
                                 const list = stores[name] || (stores[name] = []);
+                                if (value[kf] === undefined) { // autoIncrement, as the real store does
+                                    value = { ...value, [kf]: list.reduce((m, r) => Math.max(m, r[kf] || 0), 0) + 1 };
+                                }
                                 const i = list.findIndex((r) => r[kf] === value[kf]);
                                 if (i === -1) list.push({ ...value });
                                 else list[i] = { ...value };
